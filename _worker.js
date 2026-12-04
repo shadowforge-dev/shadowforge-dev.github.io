@@ -1,6 +1,11 @@
 /**
  * shadowforge.dev on Cloudflare Pages: static files plus the Hearth feedback proxy.
  *
+ * The hub's version badges ([ v1.1.6 ]) come from the App Store, not from the HTML: on the
+ * home page this worker asks Apple's public lookup which version is live and writes it into
+ * each tile. Cloudflare keeps Apple's answer for an hour. If the lookup fails, the page keeps
+ * the number written in index.html, so nothing breaks. There is nothing to update on release.
+ *
  * POST /api/feedback forwards a message to Hearth (api.shadowforge.dev) with the app
  * token, which only this worker holds. Same shape as the worker on psydex.cards,
  * quiverbooks.app and oldgold.shadowforge.dev, except that this site serves four
@@ -11,6 +16,9 @@
  */
 const APPS = ["psydex", "quiverbooks", "oldgold", "tallystick"];
 const CATEGORIES = ["general", "bug", "feature"];
+
+// Hub tile (class="app-widget <name>") → App Store id (asc_app_id in Foundry/projects.yaml).
+const APP_STORE_IDS = { psydex: "6761543630", quiverbooks: "6761543405", oldgold: "6761543424", tallystick: "6800026140" };
 
 // Repository files that were never meant to be pages.
 const HIDDEN = /^\/(\.github\/|\.gitignore$|README\.md$|package(-lock)?\.json$|script\.test\.js$|_worker\.js$|CNAME$)/;
@@ -23,9 +31,34 @@ export default {
             return handleFeedback(request, env);
         }
         if (HIDDEN.test(url.pathname)) return new Response("Not found", { status: 404 });
-        return env.ASSETS.fetch(request);
+        const page = await env.ASSETS.fetch(request);
+        if (url.pathname === "/" || url.pathname === "/index.html") return withLiveVersions(page);
+        return page;
     },
 };
+
+// The version each app has live on the App Store, or nothing if Apple doesn't answer.
+async function liveVersion(id) {
+    try {
+        const res = await fetch(`https://itunes.apple.com/lookup?id=${id}`, { cf: { cacheTtl: 3600, cacheEverything: true } });
+        const version = (await res.json()).results?.[0]?.version;
+        return /^\d+(\.\d+)*$/.test(version || "") ? version : null;
+    } catch {
+        return null;
+    }
+}
+
+async function withLiveVersions(page) {
+    if (!page.ok || !(page.headers.get("content-type") || "").includes("text/html")) return page;
+    const names = Object.keys(APP_STORE_IDS);
+    const found = await Promise.all(names.map((n) => liveVersion(APP_STORE_IDS[n])));
+    const versions = Object.fromEntries(names.map((n, i) => [n, found[i]]));
+    let tile = null;   // the tile being read; HTMLRewriter walks the page in order
+    return new HTMLRewriter()
+        .on("a.app-widget", { element(el) { tile = (el.getAttribute("class") || "").split(/\s+/).find((c) => c in versions); } })
+        .on("span.app-version", { element(el) { if (tile && versions[tile]) el.setInnerContent(`[ v${versions[tile]} ]`); } })
+        .transform(page);
+}
 
 async function handleFeedback(request, env) {
     let body;
